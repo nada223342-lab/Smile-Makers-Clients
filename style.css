@@ -1308,4 +1308,4 @@ body{
 
 /* Catalog performance and visibility */
 #view .scrollFade,#view .scrollIn,#view .scrollReveal,#view .card.staggerInit{opacity:1!important;filter:none!important;transform:none!important;visibility:visible!important;transition:none!important}
-.card .photo{animation:none!important;background:#f5f5f5!important}.card .photo img{opacity:1!important;transition:none!important}.catalogMore{display:block;margin:18px auto;padding:12px 28px;color:var(--p);font-weight:bold;border:1px solid var(--p)}
+.card .photo{animation:none!important;background:#f5f5f5!important}.card .photo img{opacity:1!important;transition:none!important}
