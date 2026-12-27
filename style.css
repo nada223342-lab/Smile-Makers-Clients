@@ -1309,3 +1309,19 @@ body{
 /* Catalog performance and visibility */
 #view .scrollFade,#view .scrollIn,#view .scrollReveal,#view .card.staggerInit{opacity:1!important;filter:none!important;transform:none!important;visibility:visible!important;transition:none!important}
 .card .photo{animation:none!important;background:#f5f5f5!important}.card .photo img{opacity:1!important;transition:none!important}
+
+/* Private customer order history */
+.trackingCard{margin:14px 0;overflow-wrap:anywhere}
+.trackingCardHead{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:5px}
+.trackingCardHead strong{font-size:18px;letter-spacing:.04em}
+.trackingStatus{display:inline-block;padding:7px 12px;border-radius:100px;background:#fff2ce;color:#795600;font-weight:700;font-size:13px}
+.trackingStatus.status-approved,.trackingStatus.status-delivered,.trackingStatus.status-completed{background:#d9f6e2;color:#145f31}
+.trackingStatus.status-rejected,.trackingStatus.status-cancelled{background:#ffe2e2;color:#9b2424}
+.trackingStatus.status-reviewing,.trackingStatus.status-quoted,.trackingStatus.status-preparing{background:#deefff;color:#174c8d}
+.trackingItems{margin:14px 0}
+.trackingItems>div{display:grid;gap:5px;border-bottom:1px solid #ddd;padding:10px 0}
+.trackingItems span{font-size:13px}
+.trackRestore{margin-top:16px}
+.trackSecret{width:100%;font-family:monospace;font-size:12px;margin:8px 0;box-sizing:border-box}
+#restoreTracking{display:grid;gap:8px;margin-top:12px}
+#bottom button{min-width:0}
