@@ -138,26 +138,37 @@ function catalog(){
 
 const trackingKey='sm-private-orders-v1';
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TOKEN_RE=/^[0-9a-f]{64}$/;
+const SHORT_TOKEN_RE=/^[A-Za-z0-9_-]{22}$/;
+const TOKEN_RE=/^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{22})$/;
 const orderCode=id=>'SM-'+String(id).slice(0,8).toUpperCase();
+const visibleOrderCode=(ref,order)=>order?.order_number!=null?'#'+order.order_number:ref?.snapshot?.order_number!=null?'#'+ref.snapshot.order_number:order?.order_code||orderCode(ref.id);
+const recoveryKey=ref=>SHORT_TOKEN_RE.test(ref.token)?ref.token:ref.id+'.'+ref.token;
 let volatileOrders=[];
 function trackedOrders(){
  const saved=read(trackingKey,[]);
- const all=[...volatileOrders,...(Array.isArray(saved)?saved:[])];
- return [...new Map(all.filter(x=>x&&UUID_RE.test(x.id)&&TOKEN_RE.test(x.token)).map(x=>[x.id,x])).values()];
+ const all=[...(Array.isArray(saved)?saved:[]),...volatileOrders];
+ return [...new Map(all.filter(x=>x&&UUID_RE.test(x.id)&&TOKEN_RE.test(x.token)).map(x=>[x.id,x])).values()].sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
 }
 function rememberOrder(ref){
- volatileOrders=[ref,...volatileOrders.filter(x=>x.id!==ref.id)];
+ const old=trackedOrders().find(x=>x.id===ref.id);
+ ref={...old,...ref};
+ if(old&&JSON.stringify(old)===JSON.stringify(ref)){const stored=read(trackingKey,[]);if(Array.isArray(stored)&&stored.some(x=>JSON.stringify(x)===JSON.stringify(ref)))return true;}
  const next=[ref,...trackedOrders().filter(x=>x.id!==ref.id)];
  write(trackingKey,next);
- return Array.isArray(read(trackingKey,[]))&&read(trackingKey,[]).some(x=>x.id===ref.id);
+ const saved=read(trackingKey,[]);
+ const persisted=Array.isArray(saved)&&saved.some(x=>x.id===ref.id&&x.token===ref.token&&JSON.stringify(x)===JSON.stringify(ref));
+ volatileOrders=volatileOrders.filter(x=>x.id!==ref.id);
+ if(!persisted)volatileOrders.unshift(ref);
+ return persisted;
 }
 function forgetOrder(id){
  volatileOrders=volatileOrders.filter(x=>x.id!==id);
  const saved=read(trackingKey,[]);
  write(trackingKey,Array.isArray(saved)?saved.filter(x=>x.id!==id):[]);
 }
-const makeToken=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+function makeToken(){
+ return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
 async function tokenHash(token){
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token));
  return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
@@ -167,161 +178,148 @@ async function fetchTracked(ref){
  if(error)throw error;
  return order;
 }
+async function fetchTrackedBatch(refs){
+ const {data:rows,error}=await db.rpc('sm_track_orders',{p_refs:refs.map(({id,token})=>({id,token}))});
+ if(error)throw error;
+ if(!Array.isArray(rows)||rows.length!==refs.length)throw Error('Incomplete tracking response');
+ return new Map(rows.map(x=>[x.id,x.order]));
+}
+function saveConfirmed(ref,order){
+ const current=trackedOrders().find(x=>x.id===ref.id)||ref;
+ return rememberOrder({...current,confirmed:true,uncertain:false,created_at:order?.created_at||current.created_at,snapshot:order||current.snapshot||null});
+}
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function transientOrderError(error){
  return !error?.code||['57014','53300','57P01','PGRST000','PGRST001','PGRST002','PGRST003'].includes(error.code)||/fetch|network|timeout|502|503|504/i.test(error.message||'');
 }
 async function submitTrackedOrder(payload,items){
- const token=makeToken(),hash=await tokenHash(token);
- let ref={id:crypto.randomUUID(),token,created_at:new Date().toISOString()};
- const contact={...payload,tracking_hash:hash};
+ let token=makeToken(),hash=await tokenHash(token);
+ let ref={id:crypto.randomUUID(),token,created_at:new Date().toISOString(),uncertain:true};
  for(let collision=0;collision<5;collision++){
+  const contact={...payload,tracking_hash:hash};
   rememberOrder(ref);
   let lastError;
   for(let retry=0;retry<3;retry++){
    try{
     const {error}=await db.rpc('sm_submit_tracked_order',{p_id:ref.id,p_contact:contact,p_items:items});
-    if(!error){let order=null;try{order=await fetchTracked(ref)}catch{}return {ref,order};}
+    if(!error){let order=null;try{order=await fetchTracked(ref)}catch{}saveConfirmed(ref,order);return {ref,order};}
     lastError=error;
    }catch(error){lastError=error;}
-   if(lastError?.code==='23505'||transientOrderError(lastError)){
-    try{const confirmed=await fetchTracked(ref);if(confirmed)return {ref,order:confirmed};}catch{}
-   }
+   // Confirm the original UUID and private key before any retry or new UUID.
+   let checked=false;
+   try{const confirmed=await fetchTracked(ref);checked=true;if(confirmed){saveConfirmed(ref,confirmed);return {ref,order:confirmed};}}catch{}
    if(lastError?.code==='23505'){
-    if(/sm_orders_order_code_unique/.test(lastError.message||'')&&!/sm_orders_pkey/.test(lastError.message||'')){
-      // A short-code collision may also be a retry of a committed order: require a successful lookup showing no matching token.
-      let checked=false;
-      try{const confirmed=await fetchTracked(ref);if(confirmed)return {ref,order:confirmed};checked=true;}catch{}
-      if(!checked)throw Error(t('تعذر التحقق من إرسال الطلب. راجع طلباتي قبل المحاولة مجددًا.','Unable to verify submission. Check My orders before trying again.'));
-      forgetOrder(ref.id);ref={...ref,id:crypto.randomUUID()};break;
+    const collisionName=String(lastError.message||'')+' '+String(lastError.details||'');
+    if(checked&&/sm_orders_order_code_unique|sm_orders_tracking_digest_unique/.test(collisionName)){
+      forgetOrder(ref.id);
+      if(collisionName.includes('sm_orders_tracking_digest_unique')){token=makeToken();hash=await tokenHash(token);}
+      ref={...ref,id:crypto.randomUUID(),token};break;
     }
     throw Error(t('تعذر تأكيد حالة الطلب. راجع طلباتي قبل إعادة الإرسال.','Unable to confirm order status. Check My orders before resubmitting.'));
    }
-   if(!transientOrderError(lastError)){forgetOrder(ref.id);throw lastError;}
-   if(retry===2)throw Error(t('الاتصال غير مستقر. حفظنا رمز المتابعة؛ راجع طلباتي قبل إعادة الإرسال لتجنب التكرار.','Connection interrupted. Your tracking reference is saved; check My orders before retrying.'));
+   if(!transientOrderError(lastError)){if(checked)forgetOrder(ref.id);throw lastError;}
+   if(retry===2)throw Error(t('الاتصال غير مستقر. حفظنا الطلب للمتابعة؛ راجع طلباتي قبل إعادة الإرسال.','Connection interrupted. Your tracking reference is saved; check My orders before retrying.'));
    await pause(700*(retry+1));
   }
  }
- throw Error(t('تعذر إنشاء رقم طلب فريد. حاول بعد قليل.','Could not allocate an order code. Try again shortly.'));
+ throw Error(t('تعذر إنشاء رقم طلب فريد. حاول بعد قليل.','Could not allocate an order number. Try again shortly.'));
 }
 const trackedStatuses={pending:['بانتظار موافقة الإدارة','Awaiting approval'],reviewing:['قيد المراجعة','Under review'],quoted:['تم إرسال السعر','Quote sent'],approved:['تمت الموافقة','Approved'],preparing:['قيد التجهيز','Preparing'],delivered:['تم التسليم','Delivered'],completed:['مكتمل','Completed'],rejected:['مرفوض','Rejected'],cancelled:['ملغي','Cancelled']};
 function trackingLabel(status){return t(...(trackedStatuses[status]||['حالة غير معروفة','Unknown status']));}
-function trackingCard(ref,order,error){
- const secret=ref.id+'.'+ref.token;
- const code=order?.order_code||orderCode(ref.id);
- const date=order?.created_at||ref.created_at;
- const detail=order?'<div class="trackingItems">'+(order.items||[]).map(i=>`<div><strong>${esc(field(i,'name')||i.name_ar||t('منتج','Product'))}</strong><span>${t('الكمية','Quantity')}: ${esc(i.quantity)} · ${i.price_visible===true?esc(money(Number(i.unit_price)*Number(i.quantity))):t('السعر عند الطلب','Price on request')}</span></div>`).join('')+'</div>':'';
- const shownTotal=order&&order.items?.some(i=>i.price_visible===true);
- return `<article class="panel trackingCard"><div class="trackingCardHead"><strong dir="ltr">${esc(code)}</strong><span class="trackingStatus status-${esc(order?.status||'unknown')}">${order?esc(trackingLabel(order.status)):t('غير مؤكد','Not confirmed')}</span></div><small>${esc(date?new Date(date).toLocaleString(lang==='ar'?'ar-SA':'en-SA'):'')}</small>${order?detail+(shownTotal?`<p><b>${t('إجمالي المنتجات المسعّرة شامل الضريبة','Priced items total including VAT')}: ${esc(money(Number(order.estimated_total)))}</b></p>`:'')+(order.admin_note?`<p>${t('رسالة الإدارة','Admin message')}: ${esc(order.admin_note)}</p>`:'')+(order.delivery_date?`<p>${t('موعد التسليم المتوقع','Expected delivery')}: ${esc(order.delivery_date)}</p>`:''):`<p class="hint">${error?t('تعذر تحديث الطلب الآن.','Could not refresh this order.'):t('لم يُعثر على الطلب بهذا المفتاح، أو لم يكتمل إرساله.','Order not found with this key, or submission has not completed.')}</p>`}<details><summary>${t('مفتاح المتابعة الخاص','Private tracking key')}</summary><p class="hint">${t('احتفظ بهذا المفتاح لاستعادة الطلب من جهاز آخر. لا تشاركه مع الآخرين.','Keep this key to restore the order on another device. Do not share it.')}</p><input class="trackSecret" readonly dir="ltr" value="${esc(secret)}" aria-label="${t('مفتاح خاص','Private key')}"><button type="button" data-copy-track="${esc(ref.id)}">${t('نسخ المفتاح','Copy key')}</button></details></article>`;
-}
-function trackingPage(){return `<section class="panel"><h1>${t('طلباتي','My orders')}</h1><p>${t('تابع حالة الطلب بعد إرساله وحتى رد الإدارة والتسليم.','Follow your order from submission through delivery.')}</p><button type="button" class="primary" data-action="refresh-tracking">${t('تحديث الحالات','Refresh statuses')}</button><details class="trackRestore"><summary>${t('استعادة طلب من جهاز آخر','Restore an order from another device')}</summary><form id="restoreTracking"><label>${t('مفتاح المتابعة الخاص','Private tracking key')}<input name="key" required dir="ltr" autocomplete="off" maxlength="101"></label><button type="submit">${t('استعادة','Restore')}</button><p class="error" id="restoreError"></p></form></details></section><div id="trackingList" aria-live="polite"></div>`;}
-let loadTrackingVersion=0;
-async function loadTracking(){
- const box=$('#trackingList');if(!box)return;
- const epoch=++loadTrackingVersion;
- const refs=trackedOrders();
- if(!refs.length){box.innerHTML=`<p class="panel">${t('لا توجد طلبات محفوظة على هذا الجهاز.','No orders saved on this device.')}</p>`;return}
- box.innerHTML=`<p class="panel">${t('جاري تحديث الطلبات…','Refreshing orders…')}</p>`;
- const cards=[];
- for(let i=0;i<refs.length;i+=4){
-  const batch=await Promise.all(refs.slice(i,i+4).map(async ref=>{try{return trackingCard(ref,await fetchTracked(ref),false)}catch{return trackingCard(ref,null,true)}}));
-  if(epoch!==loadTrackingVersion||!box.isConnected)return;
-  cards.push(...batch);box.innerHTML=cards.join('');
+function trackingWhatsApp(ref,order,mode){
+ const phone=whatsappDigits().replace(/^0/,'966');
+ if(!phone||!order)return '';
+ const code=visibleOrderCode(ref,order);
+ const lines=['السلام عليكم ورحمة الله وبركاته،','رقم الطلب: '+code,'حالة الطلب الحالية: '+(trackedStatuses[order.status]?.[0]||'قيد المتابعة')];
+ if(mode==='inquiry')lines.push('أرجو إفادتي بآخر مستجدات الطلب وموعد التجهيز أو التسليم.','شكرًا لكم.');
+ else{
+  const items=Array.isArray(order.items)?order.items:[];
+  const unknown=items.some(i=>i.price_visible!==true);
+  lines.push(unknown?'أرغب في تأكيد طلبي والحصول على عرض سعر للمنتجات غير المسعّرة.':'أرغب في تأكيد طلبي من مصنع صناع عالم البسمة.','','تفاصيل الطلب:');
+  for(const i of items){
+   const p=data.sm_products.find(x=>x.id===i.product_id);const n=p?productNumber(p):'';
+   lines.push((i.name_ar||i.name_en||'منتج')+(n?' #'+n:''),'الكمية: '+i.quantity,i.price_visible===true?'سعر الوحدة: '+Number(i.unit_price).toFixed(2)+' ريال — الإجمالي: '+(Number(i.unit_price)*Number(i.quantity)).toFixed(2)+' ريال':'السعر: يرجى تقديم عرض سعر');
+  }
+  if(items.some(i=>i.price_visible===true))lines.push('إجمالي المنتجات المسعّرة شامل الضريبة: '+Number(order.estimated_total).toFixed(2)+' ريال');
+  lines.push('يرجى تأكيد الطلب والتنسيق بشأن التسليم.','شكرًا لكم.');
  }
+ return 'https://wa.me/'+phone+'?text='+encodeURIComponent(lines.join('\n'));
 }
+function trackingCard(ref,order,error){
+ const cached=order||ref.snapshot||null;
+ const code=visibleOrderCode(ref,cached), date=cached?.created_at||ref.created_at;
+ const items=Array.isArray(cached?.items)?cached.items:[];
+ const detail=cached?'<div class="trackingItems">'+items.map(i=>{
+   const p=data.sm_products.find(x=>x.id===i.product_id),n=p?productNumber(p):'';
+   return `<div><strong>${esc(field(i,'name')||i.name_ar||t('منتج','Product'))}${n?' #'+esc(n):''}</strong><span>${t('الكمية','Quantity')}: ${esc(i.quantity)} · ${i.price_visible===true?esc(money(Number(i.unit_price)*Number(i.quantity))):t('السعر عند الطلب','Price on request')}</span></div>`;
+ }).join('')+'</div>':'';
+ const inquiry=cached?trackingWhatsApp(ref,cached,'inquiry'):'';
+ const confirm=cached&&['pending','reviewing','quoted'].includes(cached.status)?trackingWhatsApp(ref,cached,'confirm'):'';
+ const help=error?t('تعذر تحديث الحالة الآن؛ هذه آخر معلومات محفوظة.','Could not refresh; showing last saved information.'):!cached?t('جاري التحقق من استلام الطلب.','Checking order submission.'):'';
+ return `<article class="panel trackingCard" data-tracking-id="${esc(ref.id)}"><div class="trackingCardHead"><strong dir="ltr">${esc(cached?code:t('جاري التحقق','Checking'))}</strong><span class="trackingStatus status-${esc(cached?.status||'unknown')}">${cached?esc(trackingLabel(cached.status)):t('جاري التأكيد','Confirming')}</span></div><small>${esc(date?new Date(date).toLocaleString(lang==='ar'?'ar-SA':'en-SA'):'')}</small>${detail}${cached&&items.some(i=>i.price_visible===true)?`<p><b>${t('الإجمالي شامل الضريبة للمنتجات المسعّرة','Priced items total incl. VAT')}: ${esc(money(Number(cached.estimated_total)))}</b></p>`:''}${cached?.admin_note?`<p>${t('رسالة الإدارة','Admin message')}: ${esc(cached.admin_note)}</p>`:''}${cached?.delivery_date?`<p>${t('موعد التسليم المتوقع','Expected delivery')}: ${esc(cached.delivery_date)}</p>`:''}${help?`<p class="hint">${help}</p>`:''}<div class="trackingActions">${confirm?`<a class="trackingWA" href="${esc(confirm)}" target="_blank" rel="noopener noreferrer">${socialIcon('whatsapp')} ${t('تأكيد الطلب عبر واتساب','Confirm via WhatsApp')}</a>`:''}${inquiry?`<a class="trackingWA trackingInquiry" href="${esc(inquiry)}" target="_blank" rel="noopener noreferrer">${socialIcon('whatsapp')} ${t('استفسار عن حالة الطلب','Ask about order status')}</a>`:''}</div><details><summary>${t('استرجاع الطلب من جهاز آخر (اختياري)','Restore on another device (optional)')}</summary><p class="hint">${t('الطلب محفوظ تلقائيًا هنا. انسخ المفتاح الخاص فقط إذا احتجت استرجاعه من جهاز آخر؛ لا تشاركه مع أحد.','Your order is saved here automatically. Copy the private key only to restore it on another device; do not share it.')}</p><button type="button" data-copy-track="${esc(ref.id)}">${t('نسخ مفتاح الاسترجاع','Copy recovery key')}</button><input class="trackSecret" hidden readonly dir="ltr" value="${esc(recoveryKey(ref))}" aria-label="${t('مفتاح الاسترجاع','Recovery key')}"></details></article>`;
+}
+function trackingPage(){return `<section class="panel"><h1>${t('طلباتي','My orders')}</h1><p>${t('طلباتك محفوظة تلقائيًا وتتحدث حالتها أثناء فتح الصفحة.','Your orders are saved automatically and update while this page is open.')}</p><button type="button" class="primary" data-action="refresh-tracking">${t('تحديث الحالات','Refresh statuses')}</button><details class="trackRestore"><summary>${t('استعادة طلب من جهاز آخر','Restore an order from another device')}</summary><form id="restoreTracking"><label>${t('مفتاح الاسترجاع الخاص','Private recovery key')}<input name="key" required dir="ltr" autocomplete="off" spellcheck="false" maxlength="101"></label><button type="submit">${t('استعادة','Restore')}</button><p class="error" id="restoreError"></p></form></details></section><div id="trackingList" aria-live="polite"></div>`;}
+let trackingInFlight=null;
+function paintTracking(box,refs,errors=new Set()){
+ const html=refs.length?refs.map(ref=>trackingCard(ref,ref.snapshot||null,errors.has(ref.id))).join(''):`<p class="panel">${t('لا توجد طلبات محفوظة على هذا الجهاز.','No orders saved on this device.')}</p>`;
+ if(box.dataset.lastHtml===html)return;
+ const expanded=Array.from(box.querySelectorAll('article details[open]')).map(x=>x.closest('article')?.dataset.trackingId);
+ box.innerHTML=html;box.dataset.lastHtml=html;
+ box.querySelectorAll('article details').forEach(x=>{if(expanded.includes(x.closest('article')?.dataset.trackingId))x.open=true;});
+}
+async function loadTracking(){
+ const box=$('#trackingList');if(!box||trackingInFlight===box)return;
+ trackingInFlight=box;
+ try{
+  let refs=trackedOrders();if(!box.dataset.lastHtml)paintTracking(box,refs);
+  const errors=new Set();
+  for(let i=0;i<refs.length;i+=25){
+   const batch=refs.slice(i,i+25);
+   try{
+    const results=await fetchTrackedBatch(batch);
+    if(!box.isConnected)return;
+    for(const ref of batch){
+     if(!results.has(ref.id)){errors.add(ref.id);continue}
+     const order=results.get(ref.id);
+     if(order)saveConfirmed(ref,order);
+     else if(ref.uncertain&&Date.now()-Date.parse(ref.created_at)<120000){/* retain a recent ambiguous submission until verified */}
+     else forgetOrder(ref.id);
+    }
+   }catch{batch.forEach(ref=>errors.add(ref.id))}
+  }
+  if(box.isConnected)paintTracking(box,trackedOrders(),errors);
+ }finally{if(trackingInFlight===box)trackingInFlight=null}
+}
+function refreshTrackingIfVisible(){if(route()==='my-orders'&&!document.hidden)loadTracking()}
+setInterval(refreshTrackingIfVisible,5000);
+window.addEventListener('focus',refreshTrackingIfVisible);
+document.addEventListener('visibilitychange',refreshTrackingIfVisible);
+window.addEventListener('storage',e=>{if(e.key===trackingKey){volatileOrders=[];refreshTrackingIfVisible();}});
 document.addEventListener('click',async e=>{
  const button=e.target.closest('[data-copy-track]');if(!button)return;
  const ref=trackedOrders().find(x=>x.id===button.dataset.copyTrack);
  if(!ref)return;
- try{await navigator.clipboard.writeText(ref.id+'.'+ref.token);toast(t('تم نسخ المفتاح الخاص','Private key copied'))}catch{const input=button.parentElement.querySelector('input');if(input){input.focus();input.select();}toast(t('حدد المفتاح وانسخه يدويًا','Select and copy the key manually'))}
+ try{await navigator.clipboard.writeText(recoveryKey(ref));toast(t('تم نسخ مفتاح الاسترجاع','Recovery key copied'))}catch{const input=button.parentElement.querySelector('input');if(input){input.hidden=false;input.focus();input.select();}toast(t('حدد المفتاح وانسخه يدويًا','Select and copy the key manually'))}
 });
 document.addEventListener('submit',async e=>{
  if(e.target.id!=='restoreTracking')return;e.preventDefault();
  const form=e.target,button=form.querySelector('button'),errorBox=$('#restoreError');button.disabled=true;errorBox.textContent='';
  try{
-  const [id,token,...rest]=String(new FormData(form).get('key')||'').trim().split('.');
-  if(rest.length||!UUID_RE.test(id)||!TOKEN_RE.test(token))throw Error(t('المفتاح غير صحيح','Invalid key'));
-  const ref={id,token,created_at:''};const order=await fetchTracked(ref);
-  if(!order)throw Error(t('لم يُعثر على الطلب','Order not found'));
-  rememberOrder({...ref,created_at:order.created_at});form.reset();await loadTracking();
+  const key=String(new FormData(form).get('key')||'').trim();
+  let ref,order;
+  if(SHORT_TOKEN_RE.test(key)){
+   const {data:result,error}=await db.rpc('sm_restore_order',{p_token:key});
+   if(error)throw error;if(!result||!UUID_RE.test(result.id)||!result.order)throw Error(t('لم يُعثر على الطلب','Order not found'));
+   ref={id:result.id,token:key,created_at:result.order.created_at};order=result.order;
+  }else{
+   const [id,token,...rest]=key.split('.');
+   if(rest.length||!UUID_RE.test(id)||!TOKEN_RE.test(token))throw Error(t('المفتاح غير صحيح','Invalid key'));
+   ref={id,token,created_at:''};order=await fetchTracked(ref);
+   if(!order)throw Error(t('لم يُعثر على الطلب','Order not found'));
+  }
+  saveConfirmed(ref,order);form.reset();const box=$('#trackingList');if(box)paintTracking(box,trackedOrders());await loadTracking();
  }catch(err){errorBox.textContent=err.message}finally{button.disabled=false}
 });
-
-function orderWhatsAppConfirmation(id,payload,items,ref,order){
- const rows=items.map(i=>{
-   const p=data.sm_products.find(x=>x.id===i.product_id);
-   const snap=order?.items?.find(x=>x.product_id===i.product_id);
-   const q=Number(i.quantity)||0;
-   return {
-     number:p?productNumber(p):'',
-     name:p?(p.name_ar||p.name_en||'منتج'):'منتج',
-     quantity:q,
-     known:snap?snap.price_visible===true:!!p&&hasPrice(p),
-     price:snap?Number(snap.unit_price)||0:p?unitPrice(p):0,
-     discount:snap?Number(snap.discount_percent)||0:p?discountPct(p):0,
-     dimensions:p?[p.length_text,p.width_text,p.height_text].filter(Boolean).join(' × '):''
-   };
- });
- const unknown=rows.some(r=>!r.known);
- const known=rows.some(r=>r.known);
- const subtotal=rows.reduce((n,r)=>n+(r.known?r.price*r.quantity:0),0);
- const vat=Math.round(subtotal*vatRate*100)/100;
- const fmt=n=>Number(n).toFixed(2)+' ريال';
- const lines=[
-   'السلام عليكم ورحمة الله وبركاته،',
-   '',
-   unknown?'أرغب في تأكيد طلبي والحصول على عرض سعر للمنتجات غير المسعّرة.':'أرغب في تأكيد طلبي من مصنع صناع عالم البسمة.',
-   '',
-   'رقم الطلب: '+id,
-   'اسم العميل: '+(payload.contact_name||payload.individual_name||''),
-   'رقم الجوال: '+(payload.phone||'')
- ];
- if(payload.company)lines.push('اسم المؤسسة: '+payload.company);
- lines.push('','تفاصيل المنتجات المطلوبة:');
- rows.forEach((r,i)=>{
-   lines.push('',
-     (i+1)+'. '+r.name+' #'+r.number,
-     'الكمية: '+r.quantity);
-   if(r.dimensions)lines.push('الأبعاد: '+r.dimensions);
-   if(r.known){
-     if(r.discount)lines.push('الخصم: '+r.discount+'%');
-     lines.push('سعر الوحدة: '+fmt(r.price),
-                'الإجمالي: '+fmt(r.price*r.quantity));
-   }else{
-     lines.push('السعر: يرجى تقديم عرض سعر');
-   }
- });
- lines.push('','إجمالي الكميات: '+rows.reduce((n,r)=>n+r.quantity,0));
- if(known){
-   lines.push(
-     unknown?'إجمالي المنتجات المسعّرة فقط:':'ملخص الطلب:',
-     'قبل الضريبة: '+fmt(subtotal),
-     'ضريبة القيمة المضافة (15%): '+fmt(vat),
-     'شامل الضريبة: '+fmt(subtotal+vat)
-   );
- }
- if(unknown)lines.push('المنتجات غير المسعّرة لا تدخل في الإجمالي.');
- if(payload.notes)lines.push('ملاحظات: '+payload.notes);
- lines.push('','يرجى تأكيد الطلب والتنسيق بشأن التجهيز والتسليم.','شكرًا لكم.');
- const phone=whatsappDigits().replace(/^0/,'966');
- const url=phone?'https://wa.me/'+phone+'?text='+encodeURIComponent(lines.join('\n')):'';
- return `<section class="panel">
- <h1>${t('تم استلام طلبكم بنجاح','Order received successfully')}</h1>
- <p>${t('رقم الطلب','Order ID')}: ${esc(id)}</p>
- <h2>${t('تفاصيل الطلب','Order details')}</h2>
- ${rows.map(r=>`<div style="padding:14px 0;border-bottom:1px solid #ddd">
- <strong>${esc(r.name)} #${esc(String(r.number))}</strong>
- <p>${t('الكمية','Quantity')}: ${r.quantity}</p>
- <p>${r.known?esc(fmt(r.price*r.quantity)):t('السعر عند الطلب','Price on request')}</p>
- </div>`).join('')}
- ${known?`<p><strong>${unknown?t('إجمالي المنتجات المسعّرة شامل الضريبة','Priced items total including VAT'):t('الإجمالي شامل الضريبة','Total including VAT')}: ${esc(fmt(subtotal+vat))}</strong></p>`:''}
- <p>${t('يرجى التواصل معنا عبر واتساب لتأكيد طلبكم واستكمال الإجراءات.','Please contact us via WhatsApp to confirm your order.')}</p>
- ${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:10px;background:#128c4a;color:white;padding:15px 24px;border-radius:12px;font-weight:bold">${socialIcon('whatsapp')} ${t('تأكيد الطلب عبر واتساب','Confirm order via WhatsApp')}</a>`:''}
- <p class="trackingStatus status-pending">${t('بانتظار موافقة الإدارة','Awaiting admin approval')}</p>
- <button type="button" class="primary" data-route="my-orders">${t('متابعة طلباتي','Track my orders')}</button>
- <details class="trackRestore"><summary>${t('حفظ مفتاح المتابعة الخاص','Save private tracking key')}</summary><p class="hint">${t('احتفظ بالمفتاح إذا أردت متابعة الطلب من جهاز آخر أو مسحت بيانات المتصفح. لا تشاركه مع أحد.','Save this key to track from another device or after clearing browser data. Do not share it.')}</p><input class="trackSecret" dir="ltr" readonly value="${esc(ref.id+'.'+ref.token)}"><button type="button" data-copy-track="${esc(ref.id)}">${t('نسخ المفتاح','Copy key')}</button></details>
- </section>`;
-}
 
 function cartRows(){return Object.entries(cart).map(([id,n])=>{const p=data.sm_products.find(p=>p.id===id),known=p&&hasPrice(p),sum=p?unitPrice(p)*n:0;return `<div class="cartrow">${p?.image?`<img src="${esc(safeURL(p.image))}" alt="">`:'<span></span>'}<div>${esc(p?field(p,'name'):t('منتج غير متاح — احذفه لإكمال الطلب','Unavailable item — remove to continue'))}<small>${p?(known?money(sum):t('السعر عند الطلب','Price on request')):''}</small><button type="button" data-remove="${id}">${t('حذف','Remove')}</button></div><div class="qty"><button type="button" data-delta="-1" data-id="${id}">−</button><input type="number" min="1" max="100000" value="${Number(n)}" data-qty="${id}" aria-label="${t('الكمية','Quantity')}"><button type="button" data-delta="1" data-id="${id}">+</button></div></div>`}).join('')}
 function total(){return Object.entries(cart).reduce((sum,[id,n])=>{const p=data.sm_products.find(p=>p.id===id);return sum+(p&&hasPrice(p)?unitPrice(p)*n:0)},0)}
@@ -331,7 +329,7 @@ function input(k,ar,en,type='text',required=true){return `<label>${t(ar,en)}${re
 function checkout(){return `<h1>${t('إتمام الطلب','Complete order')}</h1><form id="orderForm"><section class="panel"><h2>${t('نوع العميل','Customer type')}</h2><div class="customerTypePicker"><label><input type="radio" name="customer_type" value="business"> <span>${t('مؤسسة','Business')}</span></label><label><input type="radio" name="customer_type" value="individual" checked> <span>${t('عميل فردي','Individual')}</span></label></div></section><section class="panel"><h2>${t('بيانات التواصل','Contact details')}</h2><div id="businessFields" class="formgrid">${input('company','اسم المؤسسة','Business name')}${input('contact_name','اسم المسؤول','Contact person')}${input('tax_number','الرقم الضريبي','Tax number','text',false)}${input('national_address','العنوان الوطني','National address')}${input('recipient_name','اسم المستلم','Recipient name')}${input('recipient_phone','جوال المستلم','Recipient mobile','tel')}</div><div id="individualFields" class="formgrid" hidden>${input('individual_name','الاسم','Name')}${input('individual_phone','رقم الجوال','Mobile number','tel')}</div></section><section class="panel"><h2>${t('ملخص الطلب','Order summary')}</h2>${cartRows()}<div class="cartTotals"><div><span>${t('الإجمالي','Subtotal')}</span><b>${money(total())}</b></div><div><span>${t('ضريبة القيمة المضافة 15%','VAT 15%')}</span><b>${money(vatAmount())}</b></div><div class="grand"><span>${t('الإجمالي النهائي','Final total')}</span><b>${money(grandTotal())}</b></div></div><p class="hint">${t('المنتجات بدون سعر ثابت سيتم تسعيرها عند مراجعة الطلب، وقد تتغير تكلفة الشحن حسب الموقع.','Items without a fixed price are quoted after review; shipping may vary by location.')}</p></section><section class="panel"><label>${t('ملاحظات','Notes')}<textarea name="notes" rows="4"></textarea></label><label><input name="accepted" type="checkbox" required> ${t('أوافق على','I accept the')} <a href="#page/terms" target="_blank">${t('شروط الطلب','order terms')}</a></label><p class="error" id="orderError"></p><button class="primary" ${!db?'disabled':''}>${t('إرسال الطلب','Submit order')}</button></section></form>`}
 function setupOrderType(){const f=$('#orderForm');if(!f)return;const business=$('#businessFields'),individual=$('#individualFields');if(!business||!individual)return;const sync=()=>{const checked=f.querySelector('input[name="customer_type"]:checked');const type=checked?checked.value:'individual';const isIndividual=type==='individual';business.hidden=isIndividual;individual.hidden=!isIndividual;business.style.display=isIndividual?'none':'grid';individual.style.display=isIndividual?'grid':'none';business.setAttribute('aria-hidden',isIndividual?'true':'false');individual.setAttribute('aria-hidden',isIndividual?'false':'true');business.querySelectorAll('input').forEach(el=>{el.disabled=isIndividual;if(['company','contact_name','national_address','recipient_name','recipient_phone'].includes(el.name))el.required=!isIndividual});individual.querySelectorAll('input').forEach(el=>{el.disabled=!isIndividual;el.required=isIndividual})};f.querySelectorAll('input[name="customer_type"]').forEach(el=>el.addEventListener('change',sync));sync()}
 function account(){if(session){const phone=String(session.user?.user_metadata?.phone||'');return `<section class="panel accountPanel"><h1>${t('حسابي','My account')}</h1><div class="accountIdentity"><span class="accountAvatar">${icon('account')}</span><div><strong>${esc(accountName(session.user))}</strong><small>${t('حساب عميل','Customer account')}</small>${phone?`<small dir="ltr">+${esc(phone)}</small>`:''}</div></div><div class="accountActions"><button data-action="orders">${t('طلباتي','My orders')}</button><button data-action="logout">${t('تسجيل الخروج','Sign out')}</button></div></section><div id="myOrders"></div>`}const signup=authMode==='signup';return `<section class="panel authPanel"><h1>${signup?t('إنشاء حساب جديد','Create account'):t('تسجيل الدخول','Sign in')}</h1><div class="authTabs"><button type="button" data-auth-mode="login" class="${!signup?'active':''}">${t('تسجيل الدخول','Sign in')}</button><button type="button" data-auth-mode="signup" class="${signup?'active':''}">${t('إنشاء حساب','Create account')}</button></div><p class="hint">${signup?t('اكتب اسم مستخدم ورقم جوال سعودي وكلمة مرور. بعد كده هتدخل بالاسم والباسورد فقط.','Choose a username, Saudi mobile number and password. Later you will sign in with username and password only.'):t('اكتب اسم المستخدم وكلمة المرور.','Enter your username and password.')}</p><form id="authForm"><input type="hidden" name="mode" value="${signup?'signup':'login'}"><div class="formgrid">${input('username','اسم المستخدم','Username','text')}${signup?input('phone','رقم الجوال السعودي','Saudi mobile number','tel'):''}${input('password','كلمة المرور (8 أحرف على الأقل)','Password (at least 8 characters)','password')}${signup?input('confirm_password','تأكيد كلمة المرور','Confirm password','password'):''}</div><p class="authHelp">${signup?t('اسم المستخدم من 3 إلى 30 حرفًا، وممكن عربي أو إنجليزي أو أرقام.','Username must be 3–30 characters and can use Arabic/English letters or numbers.'):''}</p><p class="error" id="authError"></p><button class="primary" ${!db?'disabled':''}>${signup?t('إنشاء الحساب','Create account'):t('تسجيل الدخول','Sign in')}</button>${!db?`<p>${t('الحسابات غير مفعّلة حتى اكتمال الربط.','Accounts are not enabled until setup is complete.')}</p>`:''}</form></section>`}
-function render(){const r=route();if(r==='home'){filter='all';groupFilter='all';featured=false;const q=$('#query');if(q)q.value='';}shell();let html='';if(['home','products','favorites'].includes(r)){const hero=data.sm_pages.find(p=>p.slug==='hero');if(r==='home'&&hero)html+=`<section class="hero">${hero.image?`<img src="${esc(safeURL(hero.image))}" alt="">`:''}<div><span class="locationBadge">${socialIcon('location')}<span>${esc(locationText())}</span></span><h1>${esc(field(hero,'title'))}</h1><p>${esc(field(hero,'body'))}</p></div></section>`;html+=`<nav class="sectionNav">${[['page/about','من نحن','About'],['page/services','خدماتنا','Services'],['centers','أعمالنا والمراكز','Our projects'],['contact','تواصل معنا','Contact']].map(([r,a,en])=>`<button data-route="${r}">${t(a,en)}</button>`).join('')}</nav><div class="chips homeMainChips"><button data-group-filter="center_halls" class="homeChip centersChip ${groupFilter==='center_halls'?'active':''}">${t('تجهيز صالات الألعاب','Play centres')}</button><button data-group-filter="home_school" class="homeChip roomsChip ${groupFilter==='home_school'?'active':''}">${t('تجهيز غرف ألعاب المنازل والمدارس','Home & school rooms')}</button><button data-group-filter="spares" class="homeChip sparePartsChip ${groupFilter==='spares'?'active':''}">${t('قطع الغيار','Spare parts')}</button><button data-route="centers" class="homeChip projectsChip">${t('أعمالنا','Our projects')}</button></div>`+catalog();}else if(r==='checkout')html=Object.keys(cart).length?checkout():`<p class="empty">${t('أضف منتجات للسلة أولًا','Add products to your cart first')}</p>`;else if(r==='my-orders')html=trackingPage();else if(r==='account'){go('my-orders');return;}else if(r==='centers')html=`<h1>${t('من أعمال المؤسسة','Our projects')}</h1><div class="centers">${data.sm_centers.map(c=>`<button class="center" data-center="${esc(c.id)}">${(c.image||c.gallery?.[0])?`<img src="${esc(safeURL(c.image||c.gallery?.[0]))}" alt="" loading="lazy" decoding="async">`:''}<h3>${c.logo?`<img class="centerLogo" src="${esc(safeURL(c.logo))}" alt="" loading="lazy" decoding="async">`:''}${esc(field(c,'name'))}</h3><p>${esc(field(c,'city'))}</p><span>${t('عرض صور المركز','View gallery')}</span></button>`).join('')}</div>`;else if(r==='contact')html=`<section class="panel contactPage"><div class="contactHeader"><div><h1>${t('تواصل معنا','Contact us')}</h1><p>${t('اختر وسيلة التواصل المناسبة وسنخدمك في تجهيز مشروعك الترفيهي.','Choose the easiest contact method and we will help you equip your play project.')}</p></div><span class="locationBadge large">${socialIcon('location')}<span>${esc(locationText())}</span></span></div><div class="contactCards">${contactCard('whatsapp',t('واتساب','WhatsApp'),phoneNumber())}${contactCard('phone',t('اتصال مباشر','Direct call'),phoneNumber())}${contactCard('location',t('اللوكيشن','Location'),locationText())}</div><h2>${t('روابطنا الأساسية','Main links')}</h2><div class="footerActions contactLinks">${socialLinks()}</div></section>`;else if(r.startsWith('page/')){const p=data.sm_pages.find(p=>p.slug===r.slice(5));if(p&&p.slug==='services'){const cards=[
+function render(){const r=route();if(r==='home'){filter='all';groupFilter='all';featured=false;const q=$('#query');if(q)q.value='';}shell();let html='';if(['home','products','favorites'].includes(r)){const hero=data.sm_pages.find(p=>p.slug==='hero');if(r==='home'&&hero)html+=`<section class="hero">${hero.image?`<img src="${esc(safeURL(hero.image))}" alt="">`:''}<div><span class="locationBadge">${socialIcon('location')}<span>${esc(locationText())}</span></span><h1>${esc(field(hero,'title'))}</h1><p>${esc(field(hero,'body'))}</p></div></section>`;html+=`<nav class="sectionNav">${[['page/about','من نحن','About'],['page/services','خدماتنا','Services'],['centers','أعمالنا والمراكز','Our projects'],['contact','تواصل معنا','Contact']].map(([r,a,en])=>`<button data-route="${r}">${t(a,en)}</button>`).join('')}</nav><div class="chips homeMainChips"><button data-group-filter="center_halls" class="homeChip centersChip ${groupFilter==='center_halls'?'active':''}">${t('تجهيز صالات الألعاب','Play centres')}</button><button data-group-filter="home_school" class="homeChip roomsChip ${groupFilter==='home_school'?'active':''}">${t('تجهيز غرف ألعاب المنازل والمدارس','Home & school rooms')}</button><button data-group-filter="spares" class="homeChip sparePartsChip ${groupFilter==='spares'?'active':''}">${t('قطع الغيار','Spare parts')}</button><button data-route="centers" class="homeChip projectsChip">${t('أعمالنا','Our projects')}</button></div>`+catalog();}else if(r==='checkout'&&!Object.keys(cart).length&&trackedOrders().some(x=>x.confirmed||x.snapshot)){location.replace('#my-orders');return;}else if(r==='checkout')html=Object.keys(cart).length?checkout():`<p class="empty">${t('أضف منتجات للسلة أولًا','Add products to your cart first')}</p>`;else if(r==='my-orders')html=trackingPage();else if(r==='account'){go('my-orders');return;}else if(r==='centers')html=`<h1>${t('من أعمال المؤسسة','Our projects')}</h1><div class="centers">${data.sm_centers.map(c=>`<button class="center" data-center="${esc(c.id)}">${(c.image||c.gallery?.[0])?`<img src="${esc(safeURL(c.image||c.gallery?.[0]))}" alt="" loading="lazy" decoding="async">`:''}<h3>${c.logo?`<img class="centerLogo" src="${esc(safeURL(c.logo))}" alt="" loading="lazy" decoding="async">`:''}${esc(field(c,'name'))}</h3><p>${esc(field(c,'city'))}</p><span>${t('عرض صور المركز','View gallery')}</span></button>`).join('')}</div>`;else if(r==='contact')html=`<section class="panel contactPage"><div class="contactHeader"><div><h1>${t('تواصل معنا','Contact us')}</h1><p>${t('اختر وسيلة التواصل المناسبة وسنخدمك في تجهيز مشروعك الترفيهي.','Choose the easiest contact method and we will help you equip your play project.')}</p></div><span class="locationBadge large">${socialIcon('location')}<span>${esc(locationText())}</span></span></div><div class="contactCards">${contactCard('whatsapp',t('واتساب','WhatsApp'),phoneNumber())}${contactCard('phone',t('اتصال مباشر','Direct call'),phoneNumber())}${contactCard('location',t('اللوكيشن','Location'),locationText())}</div><h2>${t('روابطنا الأساسية','Main links')}</h2><div class="footerActions contactLinks">${socialLinks()}</div></section>`;else if(r.startsWith('page/')){const p=data.sm_pages.find(p=>p.slug===r.slice(5));if(p&&p.slug==='services'){const cards=[
 ['ضمان المصنع','Factory warranty','ضمان لمدة سنة كاملة ضد عيوب التجهيز.','A full one-year warranty against equipment defects.'],
 ['الإشراف على الديكور','Décor supervision','الإشراف الكامل على أعمال الديكور والتصميم الداخلي بما يتناسب مع هوية المشروع.','Full supervision of décor and interior design.'],
 ['اختيار الموقع الاستراتيجي','Strategic site selection','مساعدتك في اختيار الموقع الأنسب لضمان نجاح المشروع واستقطاب العملاء.','Helping you choose the best project location.'],
@@ -344,9 +342,9 @@ function render(){const r=route();if(r==='home'){filter='all';groupFilter='all';
 
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;try{if(b.dataset.authMode){authMode=b.dataset.authMode;render();return}if(b.dataset.center){showCenter(b.dataset.center);return}if(b.dataset.productImage){const main=$('#detailImage');if(main){main.src=b.dataset.productImage;document.querySelectorAll('[data-product-image]').forEach(x=>x.classList.toggle('active',x===b));}return}if(b.dataset.galleryIndex){galleryIndex=Number(b.dataset.galleryIndex)-1;showCenter(galleryCenter);return}if(b.dataset.route){if(b.dataset.route==='home'){filter='all';groupFilter='all';featured=false;}if(b.closest('#bottom'))bounceElement(b);close();go(b.dataset.route)}if(b.dataset.add){playAddBurst(b);cart[b.dataset.add]=Math.min(100000,(Number(cart[b.dataset.add])||0)+1);persist();toast(t('أُضيف للسلة','Added to cart'))}if(b.dataset.fav){favs=favs.includes(b.dataset.fav)?favs.filter(x=>x!==b.dataset.fav):[...favs,b.dataset.fav];persist();render()}if(b.dataset.filter){filter=b.dataset.filter;groupFilter='all';featured=false;go('products')}if(b.dataset.groupFilter){filter=b.dataset.groupFilter==='spares'?'all':'games';groupFilter=b.dataset.groupFilter;featured=false;close();go('products')}if(b.dataset.featured){featured=!featured;render()}if(b.dataset.remove){delete cart[b.dataset.remove];persist();refreshCart()}if(b.dataset.delta){cart[b.dataset.id]=Math.max(1,Math.min(100000,Number(cart[b.dataset.id])+Number(b.dataset.delta)));persist();refreshCart()}switch(b.dataset.action){case'menu':open(t('الأقسام','Categories'),`<div class="menuList">${[['products','كل المنتجات','All products'],['products-home','تجهيزات غرف ألعاب المنازل والمدارس','Home & school playroom equipment'],['products-centers','تجهيزات صالات الألعاب (المراكز)','Play-centre equipment'],['products-spares','قطع الغيار','Spare parts'],['centers','المراكز وأعمالنا','Projects & centres'],['page/about','من نحن','About'],['page/services','خدماتنا','Services'],['page/terms','شروط الطلب','Order terms'],['my-orders','طلباتي','My orders'],['contact','تواصل معنا','Contact']].map(([r,a,en])=>r==='products-home'?`<button data-group-filter="home_school">${t(a,en)}</button>`:r==='products-centers'?`<button data-group-filter="center_halls">${t(a,en)}</button>`:r==='products-spares'?`<button data-group-filter="spares">${t(a,en)}</button>`:`<button data-route="${r}">${t(a,en)}</button>`).join('')}</div>`);break;case'search':$('#searchPanel').hidden=!$('#searchPanel').hidden;if(!$('#searchPanel').hidden)$('#query').focus();break;case'refresh-tracking':await loadTracking();break;case'cart':showCart();break;case'checkout':close();go('checkout');break;case'logout':await db.auth.signOut();session=null;render();break;case'orders':{const orders=await list('sm_orders');$('#myOrders').innerHTML=orders.map(o=>`<section class="panel"><b>${esc(o.id)}</b><p>${esc(o.status)}</p><p>${esc(o.created_at)}</p></section>`).join('')||t('لا توجد طلبات','No orders yet');break}}}catch(err){toast(err.message)}});
 document.addEventListener('change',e=>{if(e.target.dataset.qty){const n=Number(e.target.value);if(!Number.isInteger(n)||n<1||n>100000){e.target.value=cart[e.target.dataset.qty];return}cart[e.target.dataset.qty]=n;persist();refreshCart()}});
-document.addEventListener('submit',async e=>{if(e.target.id!=='orderForm')return;e.preventDefault();if(loading)return;loading=true;const button=e.target.querySelector('button.primary');if(button)button.disabled=true;try{if(!db)throw Error(t('الربط غير مفعّل','Not connected'));if(!Object.keys(cart).length)throw Error(t('السلة فارغة','Cart is empty'));const fd=new FormData(e.target),payload=Object.fromEntries(fd);delete payload.accepted;const type=payload.customer_type||'business';if(type==='individual'){payload.individual_phone=SM.saPhone(payload.individual_phone);if(!payload.individual_name||String(payload.individual_name).trim().length<2)throw Error(t('اكتب الاسم','Enter your name'));if(!payload.individual_phone)throw Error(t('اكتب رقم جوال سعودي صحيح يبدأ بـ 05','Enter a valid Saudi mobile number starting with 05'));payload.phone=payload.individual_phone;payload.contact_name=payload.individual_name;payload.company='';delete payload.tax_number;delete payload.national_address;delete payload.recipient_name;delete payload.recipient_phone;}else{payload.recipient_phone=SM.saPhone(payload.recipient_phone);if(!payload.company||String(payload.company).trim().length<2)throw Error(t('اكتب اسم المؤسسة','Enter the business name'));if(!payload.contact_name||String(payload.contact_name).trim().length<2)throw Error(t('اكتب اسم المسؤول','Enter the contact person'));if(!payload.recipient_phone)throw Error(t('اكتب رقم جوال سعودي صحيح يبدأ بـ 05','Enter a valid Saudi mobile number starting with 05'));payload.phone=payload.recipient_phone;}payload.email='';const items=Object.entries(cart).map(([product_id,quantity])=>({product_id,quantity}));const {ref,order}=await submitTrackedOrder(payload,items);const confirmation=orderWhatsAppConfirmation(orderCode(ref.id),payload,items,ref,order);cart={};persist();if(route()==='checkout')$('#view').innerHTML=confirmation;else toast(t('تم استلام طلبك. تابعه من طلباتي.','Order received. Track it from My orders.'));}catch(err){const el=$('#orderError');if(el)el.textContent=err.message;else toast(err.message)}finally{loading=false;if(button&&button.isConnected)button.disabled=false}});
+document.addEventListener('submit',async e=>{if(e.target.id!=='orderForm')return;e.preventDefault();if(loading)return;loading=true;const button=e.target.querySelector('button.primary');if(button)button.disabled=true;try{if(!db)throw Error(t('الربط غير مفعّل','Not connected'));if(!Object.keys(cart).length)throw Error(t('السلة فارغة','Cart is empty'));const fd=new FormData(e.target),payload=Object.fromEntries(fd);delete payload.accepted;const type=payload.customer_type||'business';if(type==='individual'){payload.individual_phone=SM.saPhone(payload.individual_phone);if(!payload.individual_name||String(payload.individual_name).trim().length<2)throw Error(t('اكتب الاسم','Enter your name'));if(!payload.individual_phone)throw Error(t('اكتب رقم جوال سعودي صحيح يبدأ بـ 05','Enter a valid Saudi mobile number starting with 05'));payload.phone=payload.individual_phone;payload.contact_name=payload.individual_name;payload.company='';delete payload.tax_number;delete payload.national_address;delete payload.recipient_name;delete payload.recipient_phone;}else{payload.recipient_phone=SM.saPhone(payload.recipient_phone);if(!payload.company||String(payload.company).trim().length<2)throw Error(t('اكتب اسم المؤسسة','Enter the business name'));if(!payload.contact_name||String(payload.contact_name).trim().length<2)throw Error(t('اكتب اسم المسؤول','Enter the contact person'));if(!payload.recipient_phone)throw Error(t('اكتب رقم جوال سعودي صحيح يبدأ بـ 05','Enter a valid Saudi mobile number starting with 05'));payload.phone=payload.recipient_phone;}payload.email='';const items=Object.entries(cart).map(([product_id,quantity])=>({product_id,quantity}));const {ref,order}=await submitTrackedOrder(payload,items);cart={};persist();go('my-orders');toast(t('تم استلام طلبك، وهو محفوظ في طلباتي.','Your order has been received and saved in My orders.'));}catch(err){const el=$('#orderError');if(el)el.textContent=err.message;else toast(err.message)}finally{loading=false;if(button&&button.isConnected)button.disabled=false}});
 $('#closeDialog').onclick=close;$('#language').onclick=()=>{lang=lang==='ar'?'en':'ar';write('sm-language',lang);close();render()};$('#query').oninput=()=>go('products');$('#category').onchange=e=>{filter=e.target.value;go('products')};$('#sort').onchange=()=>go('products');window.addEventListener('hashchange',render);
-async function init(){if(db){try{const tables=Object.keys(SM_SEED);const values=await Promise.all(tables.map(list));tables.forEach((k,i)=>data[k]=values[i]);session=null;}catch(err){$('#view').innerHTML=`<p class="error">${esc(t('تعذر تحميل بيانات الموقع: ','Unable to load store: ')+err.message)}</p>`;return}}if(!db)applyNewCatalog202612();render()}init();
+async function init(){if(db){try{const tables=Object.keys(SM_SEED);const values=await Promise.all(tables.map(list));tables.forEach((k,i)=>data[k]=values[i]);session=null;}catch(err){if(route()==='my-orders'){render();return}$('#view').innerHTML=`<p class="error">${esc(t('تعذر تحميل بيانات الموقع: ','Unable to load store: ')+err.message)}</p>`;return}}if(!db)applyNewCatalog202612();render()}init();
 
 let galleryCenter='',galleryIndex=0;
 function centerLinks(c){return '<div class="centerSocialLinks">'+[['instagram','Instagram'],['snapchat','Snapchat'],['tiktok','TikTok'],['website',t('الموقع','Website')],['whatsapp','WhatsApp']].filter(([k])=>/^https?:\/\//i.test(c[k]||'')).map(([k,label])=>`<a href="${esc(safeURL(c[k]))}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`).join(' ')+'</div>'}

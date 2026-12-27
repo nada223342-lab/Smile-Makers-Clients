@@ -1325,3 +1325,11 @@ body{
 .trackSecret{width:100%;font-family:monospace;font-size:12px;margin:8px 0;box-sizing:border-box}
 #restoreTracking{display:grid;gap:8px;margin-top:12px}
 #bottom button{min-width:0}
+
+/* Refresh-safe order history and WhatsApp follow-up */
+.trackingActions{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+.trackingWA{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:#128c4a;color:#fff!important;padding:12px 15px;border-radius:10px;font-weight:700;text-decoration:none}
+.trackingWA svg{width:20px;height:20px;flex-shrink:0;stroke:currentColor}
+.trackingInquiry{background:#fff;color:#167d43!important;border:1px solid #167d43}
+.trackingCard .trackSecret[hidden]{display:none}
+@media(max-width:480px){.trackingActions{flex-direction:column}.trackingWA{width:100%;box-sizing:border-box}}
