@@ -74,7 +74,9 @@ function sizeTitle(p){
  const size=length+'×'+width;
  if(title!=='المقاس '+size && title!=='Size '+size)return '';
  const height=String(p.height_text||'').trim();
- return t('المقاس','Size')+' <bdi dir="ltr">'+esc(size)+'</bdi>'+(height?' '+t('ارتفاع','Height')+' '+esc(height):'');
+ const unit=/^[0-9]+(?:[.,][0-9]+)?$/.test(height)?t(' متر',' m'):'';
+ const elevation=height?' '+t('ارتفاع','Height')+' '+esc(height)+unit:'';
+ return '<span class="sizeTitle">'+t('المقاس','Size')+' <bdi dir="ltr">'+esc(size)+'</bdi>'+elevation+'</span>';
 }
 function productTitle(p){
  return sizeTitle(p)||esc(field(p,'name'));
