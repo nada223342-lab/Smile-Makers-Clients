@@ -1,7 +1,7 @@
 'use strict';
 const {db,esc,safeURL,read,write,list,matches}=SM,$=s=>document.querySelector(s);let lang=read('sm-language','ar'),data=structuredClone(SM_SEED),filter='all',groupFilter='all',featured=false,session=null,loading=false,authMode='login';
 let cart=read('sm-cart',{}),favs=read('sm-favs',[]);if(!cart||typeof cart!=='object'||Array.isArray(cart))cart={};if(!Array.isArray(favs))favs=[];
-const t=(ar,en)=>lang==='ar'?ar:en,field=(o,k)=>o?.[k+'_'+lang]||o?.[k+'_ar']||'',money=n=>new Intl.NumberFormat(lang==='ar'?'ar-SA':'en-SA',{maximumFractionDigits:2}).format(n)+' '+t('ر.س','SAR');
+const t=(ar,en)=>lang==='ar'?ar:en,field=(o,k)=>o?.[k+'_'+lang]||o?.[k+'_ar']||'',money=n=>new Intl.NumberFormat('en-US',{numberingSystem:'latn',maximumFractionDigits:2}).format(n)+' '+t('ر.س','SAR');
 const groupMeta={
  home_school:[['تجهيزات غرف ألعاب المنازل والمدارس','Home & school playroom equipment'],5],
  center_halls:[['تجهيزات صالات الألعاب (المراكز)','Play-centre equipment'],6],
@@ -65,6 +65,15 @@ function applyNewCatalog202612(){
 
 
 function dimensionsLine(p){
+ // A size title already shows the footprint. Keep height on its own line.
+ const footprint = String(p?.length_text||'').trim()+'×'+String(p?.width_text||'').trim();
+ const title=field(p,'name');
+ if(p?.length_text && p?.width_text && (title==='المقاس '+footprint || title==='Size '+footprint)){
+  if(!p.height_text)return '';
+  const height=String(p.height_text).trim();
+  const unit=/^[0-9]+(?:[.,][0-9]+)?$/.test(height)?t(' متر',' m'):'';
+  return `<div class="productDimensionsInline">${t('الارتفاع','Height')} ${esc(height)}${unit}</div>`;
+ }
  const vals=[
   p?.height_text?`${t('الارتفاع','Height')} ${esc(p.height_text)}`:'',
   p?.width_text?`${t('العرض','Width')} ${esc(p.width_text)}`:'',
